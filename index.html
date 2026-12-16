@@ -122,6 +122,30 @@
         차고(홈)
       </button>
     </header>
+<section class="mb-3 bg-white rounded-2xl border border-slate-200 px-4 py-3 text-sm">
+  <div class="flex items-center justify-between gap-2">
+    <div><strong id="identity">기기 학습</strong><p id="sync" role="status" class="text-xs text-slate-600">이 브라우저에만 저장</p></div>
+    <button id="account" class="font-bold text-blue-700 py-2">로그인 · 가입</button>
+  </div>
+  <button hidden id="retry" class="text-blue-700 font-bold">저장 재시도</button>
+  <details hidden id="teacher" class="mt-2 border-t pt-3">
+    <summary class="cursor-pointer font-bold text-blue-700">학생 학습 현황</summary>
+    <button id="refresh" class="py-2 text-blue-700">새로고침</button>
+    <div id="roster" aria-live="polite"></div>
+  </details>
+</section>
+<dialog id="loginBox" class="m-auto p-6 rounded-2xl w-[92%] max-w-sm backdrop:bg-slate-900/60">
+  <form id="loginForm" class="grid gap-3 text-sm">
+    <h2 class="text-xl font-black">학습 계정</h2>
+    <p class="text-slate-600">로그인하면 기기 간 진도와 최근 5회 성적이 동기화됩니다. 담당 교사는 별명과 학습 기록을 볼 수 있어요.</p>
+    <label>이메일<input class="block w-full border p-3 rounded-xl" type="email" autocomplete="email" required id="mail"></label>
+    <label>비밀번호 (8자 이상)<input class="block w-full border p-3 rounded-xl" type="password" autocomplete="current-password" minlength="8" required id="pass"></label>
+    <label id="nickField" hidden>학습 별명 (실명 제외)<input class="block w-full border p-3 rounded-xl" maxlength="24" id="nick"></label>
+    <p id="notice" role="status" class="font-semibold text-blue-800"></p>
+    <button id="submitAuth" class="rounded-xl bg-blue-600 text-white p-3 font-bold">로그인</button>
+    <div class="flex justify-between"><button type="button" id="switchAuth">회원가입</button><button type="button" id="dismiss">닫기</button></div>
+  </form>
+</dialog>
 
     <!-- 알림 토스트 메시지 (alert 대체) -->
     <div id="toast-box" class="hidden fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[90%] max-w-[460px] bg-slate-900 text-white px-4 py-3.5 rounded-2xl shadow-xl text-base font-bold text-center animate-reveal">
@@ -488,6 +512,7 @@
 
   </div>
 
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.4/dist/umd/supabase.min.js"></script>
   <script>
     /**
      * 사용자가 제공한 자동차정비기능사(동력전달장치·클러치) 기출 31문항 전체 데이터
@@ -935,12 +960,7 @@
         if (saved) {
           const parsed = JSON.parse(saved);
           if (Array.isArray(parsed.masteredIds)) {
-            state = {
-              masteredIds: parsed.masteredIds || [],
-              wrongIds: parsed.wrongIds || [],
-              roundCount: parsed.roundCount || 0,
-              history: parsed.history || []
-            };
+            state = cleanProgress(parsed);
           }
         }
       } catch (e) {
@@ -953,6 +973,7 @@
      * 상태 저장
      */
     function saveState() {
+      if(student){pending=structuredClone(state);flushProgress();return}
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
       } catch (e) {
@@ -1501,7 +1522,145 @@
       showToast("모든 조립 및 학습 기록을 초기화했습니다!");
     }
 
-    window.addEventListener("DOMContentLoaded", initApp);
+    const el = id => document.getElementById(id);
+const client = window.supabase?.createClient('https://kzlvzbkmgvtzlseseqph.supabase.co','sb_publishable_0E3BylZcy2UtGL6B0HPJWw_x3deN4IW',{
+  auth:{storage:sessionStorage,detectSessionInUrl:false,storageKey:'mechanic-login'}
+});
+const records = () => client.from('mechanic_progress');
+let student, revision, pending, saving=false, registering=false;
+const syncText = s => el('sync').textContent=s;
+function cleanProgress(p) {
+  const ids = xs => QUESTIONS_31.map(q=>q.id).filter(id=>Array.isArray(xs)&&xs.includes(id));
+  const history = Array.isArray(p?.history) ? p.history.slice(-5).filter(h=>Number.isInteger(h?.score)&&h.score>=0&&h.score<=100).map(h=>({
+    ...h,label:String(h.label).replace(/[<>&]/g,'').slice(0,40)
+  })) : [];
+  return {masteredIds:ids(p?.masteredIds),wrongIds:ids(p?.wrongIds),
+    roundCount:Number.isSafeInteger(p?.roundCount)?p.roundCount:0,history};
+}
+async function flushProgress(){
+  if(saving || !pending) return;
+  saving=true;
+  el('retry').hidden=true;
+  syncText('저장 중…');
+  try {
+    while(pending){
+      const sent=pending;
+      const {data,error}=await records().update({progress:sent}).eq('user_id',student.id).eq('revision',revision).select('revision').maybeSingle();
+      if(error) throw error;
+      if(!data){
+        syncText('다른 기기에서 변경됨 · 새로고침하면 미저장 내용이 사라집니다.');
+        return;
+      }
+      revision=data.revision;
+      if(sent===pending) pending=null;
+    }
+    syncText('동기화 완료');
+  }catch{
+    syncText('저장 실패 · 연결 확인 후 재시도하세요.');
+    el('retry').hidden=false;
+  }finally{saving=false}
+}
+el('retry').onclick=flushProgress;
+window.addEventListener('online',flushProgress);
+window.addEventListener('beforeunload',e=>{if(pending){e.preventDefault();e.returnValue=true}});
+async function showStudents(){
+  const box=el('roster');
+  box.textContent='불러오는 중…';
+  try{
+    let rows=[];
+    for(let offset=0;;offset+=100){
+      const {data,error}=await records().select('*').neq('user_id',student.id).order('updated_at',{ascending:false}).order('user_id').range(offset,offset+99);
+      if(error) throw error;
+      rows.push(...data);
+      if(data.length<100) break;
+    }
+    box.textContent='학생 '+rows.length+'명 · 최근 점수는 최신순';
+    for(const row of rows){
+      const p=cleanProgress(row.progress);
+      const card=document.createElement('div');
+      card.className='my-2 p-3 bg-slate-50 rounded-xl whitespace-pre-line break-words';
+      card.textContent=row.nickname+' · '+new Date(row.updated_at).toLocaleString('ko-KR')+'\n숙달 '+p.masteredIds.length+'/31 · 오답 '+p.wrongIds.length+'개 · '+p.roundCount+'회\n최근 점수  '+(p.history.reverse().map(h=>h.score+'점').join(' / ')||'기록 없음');
+      box.append(card);
+    }
+  }catch{box.textContent='조회 실패 · 다시 시도하세요.'}
+}
+el('refresh').onclick=showStudents;
+el('teacher').ontoggle=()=>{if(el('teacher').open) showStudents()};
+el('switchAuth').onclick=()=>{
+  registering=!registering;
+  el('nickField').hidden=!registering;
+  el('nick').required=registering;
+  el('pass').autocomplete=registering?'new-password':'current-password';
+  el('submitAuth').textContent=registering?'회원가입':'로그인';
+  el('switchAuth').textContent=registering?'로그인으로 돌아가기':'회원가입';
+  el('notice').textContent='';
+};
+el('dismiss').onclick=()=>el('loginBox').close();
+el('loginBox').onclose=()=>el('loginForm').reset();
+el('loginForm').onsubmit=async e=>{
+  e.preventDefault();
+  const args={email:el('mail').value.trim(),password:el('pass').value};
+  const nickname=el('nick').value.trim();
+  if(registering&&!nickname){el('notice').textContent='별명을 입력하세요.';return}
+  el('loginForm').inert=true;
+  el('notice').textContent='처리 중…';
+  try{
+    const {data,error}=registering?await client.auth.signUp({...args,options:{data:{nickname},emailRedirectTo:location.origin+location.pathname}}):await client.auth.signInWithPassword(args);
+    if(error) throw error;
+    if(data.session){location.reload();return}
+    el('loginForm').inert=false;
+    el('switchAuth').click();
+    el('notice').textContent='인증 메일의 링크를 누른 뒤 이 화면에서 로그인하세요. 이미 가입했다면 바로 로그인하세요.';
+  }catch(err){
+    el('notice').textContent=err.status===429?'요청이 많습니다. 잠시 후 다시 시도하세요.':'이메일, 비밀번호와 메일 인증 여부를 확인하세요.';
+  }finally{el('loginForm').inert=false}
+};
+async function logout(){
+  if(pending&&!confirm('저장하지 못한 기록을 버리고 로그아웃할까요?')) return;
+  pending=null;
+  document.body.inert=true;
+  try{await client.auth.signOut({scope:'local'})}
+  finally{sessionStorage.removeItem('mechanic-login');location.reload()}
+}
+async function boot(){
+  document.body.inert=true;
+  el('account').onclick=()=>el('loginBox').showModal();
+  try{
+    if(!client){syncText('로그인 서비스 연결 실패 · 기기에만 저장');el('account').hidden=true;return}
+    const {data:{session},error}=await client.auth.getSession();
+    if(error) throw error;
+    if(!session)return;
+    const user=session.user;
+    let {data:row,error:readError}=await records().select('*').eq('user_id',user.id).maybeSingle();
+    if(readError)throw readError;
+    if(!row){
+      const nickname=String(user.user_metadata?.nickname||'학습자').trim().slice(0,24)||'학습자';
+      const local=cleanProgress(state);
+      const take=(local.roundCount||local.masteredIds.length||local.wrongIds.length)&&confirm('이 기기의 기존 기록이 본인 것인가요? 확인하면 계정으로 옮기고 기기 기록을 지웁니다. 취소하면 새로 시작합니다.');
+      const created=await records().insert({nickname,progress:take?local:cleanProgress(null)}).select().single();
+      if(created.error)throw created.error;
+      row=created.data;
+      if(take)localStorage.removeItem(STORAGE_KEY);
+    }
+    student=user;
+    revision=row.revision;
+    state=cleanProgress(row.progress);
+    renderDashboard();
+    el('identity').textContent=row.nickname;
+    syncText('동기화 완료');
+    el('account').textContent='로그아웃';
+    el('account').onclick=logout;
+    const role=await client.rpc('mechanic_is_teacher');
+    if(role.error)syncText('학습 기록 연결됨 · 권한 확인 실패');
+    else el('teacher').hidden=!role.data;
+  }catch{
+    syncText('계정 연결 실패 · 새로고침하거나 로그아웃하세요.');
+    el('account').textContent='로그아웃';
+    el('account').onclick=logout;
+    document.querySelectorAll('button').forEach(b=>{if(b!==el('account'))b.disabled=true});
+  }finally{document.body.inert=false}
+}
+window.addEventListener('DOMContentLoaded',()=>{initApp();boot()});
   </script>
 </body>
 </html>
